@@ -64,13 +64,18 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-              <application android:label="Roblox Unfriender" android:allowBackup="false">
-                  <activity android:name=".MainActivity" android:exported="true">
+              <application android:name=".App" android:label="Roblox Unfriender" android:allowBackup="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode|density|locale|layoutDirection">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -86,6 +91,26 @@ jobs:
                   </service>
               </application>
           </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/sttar/unfriender/App.kt <<'EOF_FILE'
+          package com.sttar.unfriender
+
+          import android.app.Application
+
+          /** Saves the last crash so it can be shown inside the app. */
+          class App : Application() {
+              override fun onCreate() {
+                  super.onCreate()
+                  val prev = Thread.getDefaultUncaughtExceptionHandler()
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      try {
+                          getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                              .putString("crash", android.util.Log.getStackTraceString(e).take(1500)).commit()
+                      } catch (_: Throwable) {}
+                      prev?.uncaughtException(t, e)
+                  }
+              }
+          }
           EOF_FILE
           cat > app/src/main/java/com/sttar/unfriender/RobloxApi.kt <<'EOF_FILE'
           package com.sttar.unfriender
@@ -286,7 +311,7 @@ jobs:
                           if (finalMsg == null) finalMsg = if (i >= targets.size) "TAPOS! Lahat na-unfriend." else "Stopped."
                       } catch (e: RobloxApi.AuthException) {
                           finalMsg = "AUTH ERROR: ${e.message}"
-                      } catch (e: Exception) {
+                      } catch (e: Throwable) {
                           finalMsg = "Error: ${e.message}"
                       } finally {
                           running = false
@@ -308,6 +333,8 @@ jobs:
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
+          import android.net.Uri
+          import android.provider.Settings
           import android.text.InputType
           import android.widget.*
 
@@ -395,10 +422,18 @@ jobs:
                   val col = page()
                   col.addView(tv("Roblox Unfriender", 24f))
                   col.addView(tv("Naka-login: ${p.getString("name", "?")}"))
+                  val crash = p.getString("crash", null)
+                  if (crash != null) {
+                      col.addView(tv("May na-crash dati (ipakita mo sa akin):\n$crash", 10f))
+                      col.addView(Button(this).apply {
+                          text = "Clear crash log"
+                          setOnClickListener { p.edit().remove("crash").apply(); showMain() }
+                      })
+                  }
                   val fr = tv("Friends: ...")
                   col.addView(fr)
                   val cookieNow = p.getString("cookie", "") ?: ""
-                  Thread {
+                  if (Engine.running) fr.text = "Friends: (tumatakbo ang unfriend)" else Thread {
                       try {
                           val api = RobloxApi(cookieNow)
                           val n = api.friendCount(api.me().id)
@@ -432,6 +467,11 @@ jobs:
                   start.setOnClickListener {
                       val d = ((delay.text.toString().toDoubleOrNull() ?: 4.0) * 1000).toLong().coerceAtLeast(2000L)
                       p.edit().putString("keep", keep.text.toString()).putString("delay", d.toString()).apply()
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "I-allow muna ang 'Display over other apps', tapos pindutin ulit.", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          return@setOnClickListener
+                      }
                       if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
                       AlertDialog.Builder(this)
                           .setTitle("Sigurado ka?")
@@ -439,7 +479,7 @@ jobs:
                           .setPositiveButton("Oo, simulan") { _, _ ->
                               startForegroundService(Intent(this, WorkService::class.java))
                               Engine.start(applicationContext)
-                              Toast.makeText(this, "Tumatakbo na sa background. May notification pag tapos.", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Tumatakbo na sa background. May floating counter at notification pag tapos.", Toast.LENGTH_LONG).show()
                           }
                           .setNegativeButton("Cancel", null).show()
                   }
@@ -475,6 +515,13 @@ jobs:
           import android.os.Build
           import android.os.IBinder
           import android.os.PowerManager
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.TextView
 
           /** Keeps the unfriend job alive in the background and shows a notification when done. */
           class WorkService : Service() {
@@ -483,8 +530,47 @@ jobs:
               private var wake: PowerManager.WakeLock? = null
               private var lastNotif = 0L
               private var finished = false
+              private var wm: WindowManager? = null
+              private var bubble: TextView? = null
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun bubbleText() =
+                  if (Engine.total > 0) "${Engine.ok + Engine.fail}/${Engine.total}" else "..."
+
+              private fun buildBubble() {
+                  val w = getSystemService(WINDOW_SERVICE) as WindowManager
+                  wm = w
+                  val t = TextView(this).apply {
+                      text = bubbleText()
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
+                      setBackgroundColor(Color.argb(170, 0, 0, 0))
+                      setPadding(dp(10), dp(6), dp(10), dp(6))
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 30; y = 200 }
+                  var sx = 0; var sy = 0; var tx = 0f; var ty = 0f
+                  t.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = sx + (e.rawX - tx).toInt(); lp.y = sy + (e.rawY - ty).toInt()
+                              w.updateViewLayout(t, lp)
+                          }
+                      }
+                      true
+                  }
+                  w.addView(t, lp)
+                  bubble = t
+              }
 
               private val listener: () -> Unit = {
+                  bubble?.text = bubbleText()
                   if (Engine.running) {
                       val now = System.currentTimeMillis()
                       if (now - lastNotif > 3000) {
@@ -508,7 +594,9 @@ jobs:
               override fun onBind(i: Intent?): IBinder? = null
 
               private fun openApp() = PendingIntent.getActivity(
-                  this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  this, 0,
+                  Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
+                  PendingIntent.FLAG_IMMUTABLE)
 
               private fun ongoing(): Notification {
                   val b = Notification.Builder(this, runCh)
@@ -535,6 +623,7 @@ jobs:
                           .apply { acquire(4 * 60 * 60 * 1000L) }
                   }
                   finished = false
+                  if (bubble == null && Settings.canDrawOverlays(this)) buildBubble()
                   Engine.listeners.remove(listener)
                   Engine.listeners.add(listener)
                   return START_NOT_STICKY
@@ -543,6 +632,8 @@ jobs:
               override fun onDestroy() {
                   Engine.listeners.remove(listener)
                   wake?.let { if (it.isHeld) it.release() }
+                  bubble?.let { v -> runCatching { wm?.removeView(v) } }
+                  bubble = null
                   super.onDestroy()
               }
           }
