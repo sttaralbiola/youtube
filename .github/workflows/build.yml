@@ -64,7 +64,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -77,12 +77,12 @@ jobs:
                       </intent-filter>
                   </activity>
                   <service
-                      android:name=".FloatingService"
+                      android:name=".WorkService"
                       android:exported="false"
                       android:foregroundServiceType="specialUse">
                       <property
                           android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                          android:value="floating overlay controller for user-initiated bulk unfriend" />
+                          android:value="user-initiated background bulk unfriend task" />
                   </service>
               </application>
           </manifest>
@@ -90,19 +90,20 @@ jobs:
           cat > app/src/main/java/com/sttar/unfriender/RobloxApi.kt <<'EOF_FILE'
           package com.sttar.unfriender
 
+          import org.json.JSONArray
           import org.json.JSONObject
           import java.net.HttpURLConnection
           import java.net.URL
+          import java.net.URLEncoder
 
           class RobloxApi(rawCookie: String) {
-              data class Friend(val id: Long, val name: String)
               data class Me(val id: Long, val name: String)
               class AuthException(msg: String) : Exception(msg)
 
               private val cookie = rawCookie.trim().removePrefix(".ROBLOSECURITY=").trim()
               private var csrf = ""
 
-              private fun call(method: String, url: String): Triple<Int, String, String?> {
+              private fun call(method: String, url: String, body: String? = null): Triple<Int, String, String?> {
                   val c = URL(url).openConnection() as HttpURLConnection
                   c.requestMethod = method
                   c.connectTimeout = 15000
@@ -114,14 +115,25 @@ jobs:
                       c.setRequestProperty("X-CSRF-TOKEN", csrf)
                       c.setRequestProperty("Content-Type", "application/json")
                       c.doOutput = true
-                      c.outputStream.use { it.write(ByteArray(0)) }
+                      c.outputStream.use { it.write((body ?: "").toByteArray()) }
                   }
                   val code = c.responseCode
-                  val body = (if (code >= 400) c.errorStream else c.inputStream)
+                  val text = (if (code >= 400) c.errorStream else c.inputStream)
                       ?.bufferedReader()?.use { it.readText() } ?: ""
                   val token = c.getHeaderField("x-csrf-token")
                   c.disconnect()
-                  return Triple(code, body, token)
+                  return Triple(code, text, token)
+              }
+
+              /** POST with automatic CSRF token refresh. */
+              private fun post(url: String, body: String? = null): Triple<Int, String, String?> {
+                  var res = call("POST", url, body)
+                  if (res.first == 403 && res.third != null) {
+                      csrf = res.third!!
+                      res = call("POST", url, body)
+                  }
+                  if (res.first == 401) throw AuthException("Expired ang cookie")
+                  return res
               }
 
               fun me(): Me {
@@ -132,28 +144,66 @@ jobs:
                   return Me(o.getLong("id"), o.getString("name"))
               }
 
-              fun friends(userId: Long): List<Friend> {
-                  val (code, body, _) = call("GET", "https://friends.roblox.com/v1/users/$userId/friends")
+              fun friendCount(userId: Long): Int {
+                  val (code, body, _) = call("GET", "https://friends.roblox.com/v1/users/$userId/friends/count")
                   if (code == 401) throw AuthException("Expired ang cookie")
-                  if (code != 200) throw Exception("friends HTTP $code")
-                  val arr = JSONObject(body).getJSONArray("data")
-                  return (0 until arr.length()).map {
-                      val o = arr.getJSONObject(it)
-                      Friend(o.getLong("id"), o.getString("name"))
-                  }
+                  if (code != 200) throw Exception("count HTTP $code")
+                  return JSONObject(body).getInt("count")
               }
 
-              /** Returns the HTTP status code (200 = success, 429 = rate limited). Auto-refreshes CSRF token. */
-              fun unfriend(targetId: Long): Int {
-                  val url = "https://friends.roblox.com/v1/users/$targetId/unfriend"
-                  var res = call("POST", url)
-                  if (res.first == 403 && res.third != null) {
-                      csrf = res.third!!
-                      res = call("POST", url)
+              private fun nextCursor(o: JSONObject): String? {
+                  for (k in listOf("NextCursor", "nextPageCursor")) {
+                      if (o.has(k) && !o.isNull(k)) {
+                          val s = o.getString(k)
+                          if (s.isNotEmpty()) return s
+                      }
                   }
-                  if (res.first == 401) throw AuthException("Expired ang cookie")
-                  return res.first
+                  return null
               }
+
+              /** Gets ALL friend IDs using the paginated /friends/find endpoint (the plain /friends endpoint caps at 200). */
+              fun friendIds(userId: Long, isRunning: () -> Boolean, onProgress: (Int) -> Unit): List<Long> {
+                  val ids = ArrayList<Long>()
+                  var cursor: String? = null
+                  var pages = 0
+                  while (isRunning() && pages < 100) {
+                      var url = "https://friends.roblox.com/v1/users/$userId/friends/find?limit=50"
+                      if (cursor != null) url += "&cursor=" + URLEncoder.encode(cursor, "UTF-8")
+                      var res: Triple<Int, String, String?>? = null
+                      for (attempt in 1..6) {
+                          val r = call("GET", url)
+                          if (r.first == 401) throw AuthException("Expired ang cookie")
+                          if (r.first == 200) { res = r; break }
+                          Thread.sleep(5000L * attempt)
+                      }
+                      if (res == null) throw Exception("Hindi makuha ang friends list (rate limit o server error)")
+                      val o = JSONObject(res.second)
+                      val arr: JSONArray = o.optJSONArray("PageItems") ?: o.optJSONArray("data") ?: JSONArray()
+                      for (i in 0 until arr.length()) ids.add(arr.getJSONObject(i).getLong("id"))
+                      onProgress(ids.size)
+                      cursor = nextCursor(o)
+                      pages++
+                      if (cursor == null) break
+                      Thread.sleep(700)
+                  }
+                  return ids.distinct()
+              }
+
+              /** Usernames -> user IDs (for the keep list). Unknown names are ignored. */
+              fun resolveUsernames(names: List<String>): Set<Long> {
+                  if (names.isEmpty()) return emptySet()
+                  val body = JSONObject()
+                      .put("usernames", JSONArray(names))
+                      .put("excludeBannedUsers", false).toString()
+                  val (code, text, _) = post("https://users.roblox.com/v1/usernames/users", body)
+                  if (code != 200) return emptySet()
+                  val arr = JSONObject(text).getJSONArray("data")
+                  return (0 until arr.length()).map { arr.getJSONObject(it).getLong("id") }.toSet()
+              }
+
+              /** Returns the HTTP status code (200 = success, 429 = rate limited). */
+              fun unfriend(targetId: Long): Int =
+                  post("https://friends.roblox.com/v1/users/$targetId/unfriend").first
           }
           EOF_FILE
           cat > app/src/main/java/com/sttar/unfriender/Engine.kt <<'EOF_FILE'
@@ -197,8 +247,8 @@ jobs:
                   if (running) return
                   val p = ctx.applicationContext.getSharedPreferences("cfg", Context.MODE_PRIVATE)
                   val cookie = p.getString("cookie", "") ?: ""
-                  val keep = (p.getString("keep", "") ?: "").split(",")
-                      .map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+                  val keepNames = (p.getString("keep", "") ?: "").split(",")
+                      .map { it.trim() }.filter { it.isNotEmpty() }
                   var delay = ((p.getString("delay", "4000") ?: "4000").toLongOrNull() ?: 4000L).coerceAtLeast(2000L)
                   running = true; ok = 0; fail = 0; total = 0
                   upd("Nagsisimula...")
@@ -207,14 +257,18 @@ jobs:
                       try {
                           val api = RobloxApi(cookie)
                           val me = api.me()
-                          val targets = api.friends(me.id).filter { it.name.lowercase() !in keep }
+                          upd("Kinukuha ang friends list...")
+                          val all = api.friendIds(me.id, { running }) { n -> upd("Kinukuha ang friends list... $n") }
+                          val keepIds = api.resolveUsernames(keepNames)
+                          val targets = all.filter { it !in keepIds }
+                          if (running) upd("Nakita: ${all.size} friends. I-unfriend: ${targets.size} (keep: ${all.size - targets.size})")
                           total = targets.size
                           if (total == 0) finalMsg = "Walang i-unfriend."
                           var i = 0
                           var tries429 = 0
                           while (i < targets.size && running) {
                               val f = targets[i]
-                              val code = api.unfriend(f.id)
+                              val code = api.unfriend(f)
                               if (code == 429) {
                                   tries429++
                                   if (tries429 > 6) { finalMsg = "Rate limit pa rin. Huminto muna. Try ulit mamaya."; break }
@@ -225,7 +279,7 @@ jobs:
                               tries429 = 0
                               if (code == 200) ok++ else fail++
                               i++
-                              upd("Last: ${f.name}")
+                              upd("Last ID: $f")
                               nap(delay + Random.nextLong(0, 2000))
                               if (code == 200 && ok % 20 == 0 && i < targets.size) nap(45000L, "Batch pause")
                           }
@@ -250,12 +304,10 @@ jobs:
           import android.app.AlertDialog
           import android.content.Intent
           import android.content.SharedPreferences
-          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
-          import android.provider.Settings
           import android.text.InputType
           import android.widget.*
 
@@ -349,7 +401,7 @@ jobs:
                   Thread {
                       try {
                           val api = RobloxApi(cookieNow)
-                          val n = api.friends(api.me().id).size
+                          val n = api.friendCount(api.me().id)
                           ui.post { fr.text = "Friends: $n" }
                       } catch (e: RobloxApi.AuthException) {
                           ui.post {
@@ -380,19 +432,14 @@ jobs:
                   start.setOnClickListener {
                       val d = ((delay.text.toString().toDoubleOrNull() ?: 4.0) * 1000).toLong().coerceAtLeast(2000L)
                       p.edit().putString("keep", keep.text.toString()).putString("delay", d.toString()).apply()
-                      if (!Settings.canDrawOverlays(this)) {
-                          Toast.makeText(this, "I-allow muna ang 'Display over other apps', tapos pindutin ulit.", Toast.LENGTH_LONG).show()
-                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-                          return@setOnClickListener
-                      }
                       if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
                       AlertDialog.Builder(this)
                           .setTitle("Sigurado ka?")
                           .setMessage("I-unfriend lahat ng friends mo maliban sa keep list. Hindi na ito mababawi.")
                           .setPositiveButton("Oo, simulan") { _, _ ->
-                              startForegroundService(Intent(this, FloatingService::class.java))
+                              startForegroundService(Intent(this, WorkService::class.java))
                               Engine.start(applicationContext)
-                              Toast.makeText(this, "Tumatakbo na. Pwede ka na mag-Roblox.", Toast.LENGTH_LONG).show()
+                              Toast.makeText(this, "Tumatakbo na sa background. May notification pag tapos.", Toast.LENGTH_LONG).show()
                           }
                           .setNegativeButton("Cancel", null).show()
                   }
@@ -419,108 +466,83 @@ jobs:
               }
           }
           EOF_FILE
-          cat > app/src/main/java/com/sttar/unfriender/FloatingService.kt <<'EOF_FILE'
+          cat > app/src/main/java/com/sttar/unfriender/WorkService.kt <<'EOF_FILE'
           package com.sttar.unfriender
 
           import android.app.*
           import android.content.Intent
           import android.content.pm.ServiceInfo
-          import android.graphics.Color
-          import android.graphics.PixelFormat
           import android.os.Build
           import android.os.IBinder
-          import android.provider.Settings
-          import android.view.Gravity
-          import android.view.MotionEvent
-          import android.view.WindowManager
-          import android.widget.*
+          import android.os.PowerManager
 
-          class FloatingService : Service() {
-              private var wm: WindowManager? = null
-              private var root: LinearLayout? = null
-              private var status: TextView? = null
-              private var btn: Button? = null
+          /** Keeps the unfriend job alive in the background and shows a notification when done. */
+          class WorkService : Service() {
+              private val runCh = "unfriender_run"
+              private val doneCh = "unfriender_done"
+              private var wake: PowerManager.WakeLock? = null
+              private var lastNotif = 0L
+              private var finished = false
+
               private val listener: () -> Unit = {
-                  sync()
-                  if (!Engine.running && root == null) stopSelf()
+                  if (Engine.running) {
+                      val now = System.currentTimeMillis()
+                      if (now - lastNotif > 3000) {
+                          lastNotif = now
+                          getSystemService(NotificationManager::class.java).notify(1, ongoing())
+                      }
+                  } else if (!finished) {
+                      finished = true
+                      getSystemService(NotificationManager::class.java).notify(2,
+                          Notification.Builder(this, doneCh)
+                              .setContentTitle("Roblox Unfriender: Tapos na")
+                              .setContentText(Engine.status.replace("\n", " • "))
+                              .setSmallIcon(android.R.drawable.ic_menu_delete)
+                              .setAutoCancel(true)
+                              .setContentIntent(openApp())
+                              .build())
+                      stopSelf()
+                  }
               }
 
               override fun onBind(i: Intent?): IBinder? = null
 
-              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun openApp() = PendingIntent.getActivity(
+                  this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
 
-              private fun sync() {
-                  status?.text = Engine.status
-                  btn?.text = if (Engine.running) "Stop" else "Close"
+              private fun ongoing(): Notification {
+                  val b = Notification.Builder(this, runCh)
+                      .setContentTitle("Nag-uunfriend sa background...")
+                      .setContentText(Engine.status.replace("\n", " • "))
+                      .setSmallIcon(android.R.drawable.ic_menu_delete)
+                      .setOngoing(true)
+                      .setContentIntent(openApp())
+                  if (Engine.total > 0) b.setProgress(Engine.total, Engine.ok + Engine.fail, false)
+                  return b.build()
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  val ch = "unfriender"
-                  getSystemService(NotificationManager::class.java)
-                      .createNotificationChannel(NotificationChannel(ch, "Unfriender", NotificationManager.IMPORTANCE_LOW))
-                  val n = Notification.Builder(this, ch)
-                      .setContentTitle("Roblox Unfriender")
-                      .setContentText("Running...")
-                      .setSmallIcon(android.R.drawable.ic_menu_delete).build()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(runCh, "Running", NotificationManager.IMPORTANCE_LOW))
+                  nm.createNotificationChannel(NotificationChannel(doneCh, "Finished", NotificationManager.IMPORTANCE_DEFAULT))
                   if (Build.VERSION.SDK_INT >= 34)
-                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-                  else startForeground(1, n)
+                      startForeground(1, ongoing(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  else startForeground(1, ongoing())
 
-                  if (root == null && Settings.canDrawOverlays(this)) buildWindow()
+                  if (wake == null) {
+                      wake = getSystemService(PowerManager::class.java)
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "unfriender:work")
+                          .apply { acquire(4 * 60 * 60 * 1000L) }
+                  }
+                  finished = false
                   Engine.listeners.remove(listener)
                   Engine.listeners.add(listener)
-                  sync()
                   return START_NOT_STICKY
-              }
-
-              private fun buildWindow() {
-                  val w = getSystemService(WINDOW_SERVICE) as WindowManager
-                  wm = w
-                  val r = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.argb(220, 20, 20, 20))
-                      setPadding(dp(10), dp(8), dp(10), dp(8))
-                  }
-                  r.addView(TextView(this).apply {
-                      text = "☰ Unfriender (drag)"; setTextColor(Color.WHITE); textSize = 12f
-                  })
-                  status = TextView(this).apply {
-                      text = "..."; setTextColor(Color.parseColor("#9EFFA0")); textSize = 12f
-                      maxWidth = dp(220)
-                  }
-                  r.addView(status)
-                  btn = Button(this).apply {
-                      text = "Stop"; textSize = 11f
-                      setOnClickListener { if (Engine.running) Engine.stop() else stopSelf() }
-                  }
-                  r.addView(btn)
-
-                  val lp = WindowManager.LayoutParams(
-                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                      PixelFormat.TRANSLUCENT
-                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 20; y = 200 }
-
-                  var sx = 0; var sy = 0; var tx = 0f; var ty = 0f
-                  r.setOnTouchListener { _, e ->
-                      when (e.action) {
-                          MotionEvent.ACTION_DOWN -> { sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY }
-                          MotionEvent.ACTION_MOVE -> {
-                              lp.x = sx + (e.rawX - tx).toInt(); lp.y = sy + (e.rawY - ty).toInt()
-                              w.updateViewLayout(r, lp)
-                          }
-                      }
-                      true
-                  }
-                  w.addView(r, lp)
-                  root = r
               }
 
               override fun onDestroy() {
                   Engine.listeners.remove(listener)
-                  root?.let { v -> runCatching { wm?.removeView(v) } }
-                  root = null
+                  wake?.let { if (it.isHeld) it.release() }
                   super.onDestroy()
               }
           }
