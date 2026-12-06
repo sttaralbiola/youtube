@@ -1,0 +1,709 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate project files
+        run: |
+          mkdir -p proj && cd proj
+          mkdir -p app
+          cat > app/build.gradle.kts <<'FT_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.sttar.floattube"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.sttar.floattube"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          FT_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'FT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+          
+              <application
+                  android:label="FloatTube"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+          
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+          
+                  <activity android:name=".SettingsActivity" android:exported="false" />
+          
+                  <service android:name=".FloatingService" android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+                  <service android:name=".KeepAliveService" android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+              </application>
+          </manifest>
+          FT_EOF
+          mkdir -p app/src/main/java/com/sttar/floattube
+          cat > app/src/main/java/com/sttar/floattube/FloatingService.kt <<'FT_EOF'
+          package com.sttar.floattube
+          
+          import android.annotation.SuppressLint
+          import android.app.Service
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.IBinder
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewOutlineProvider
+          import android.view.WindowManager
+          import android.webkit.WebView
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+          
+          class FloatingService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var lp: WindowManager.LayoutParams
+              private lateinit var bp: WindowManager.LayoutParams
+              private var card: LinearLayout? = null
+              private var bubble: TextView? = null
+              private var web: WebView? = null
+              private var minimized = false
+              private var prevW = 0
+              private var prevH = 0
+              private var d = 1f
+          
+              private fun dp(v: Int) = (v * d).toInt()
+          
+              override fun onBind(i: Intent?): IBinder? = null
+          
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  Notif.start(this, "Floating player active", 2)
+                  val url = i?.getStringExtra("url") ?: "https://m.youtube.com"
+                  if (card == null) build(url) else {
+                      web?.loadUrl(url)
+                      if (minimized) restore()
+                  }
+                  return START_NOT_STICKY
+              }
+          
+              private fun overlayType() =
+                  if (Build.VERSION.SDK_INT >= 26) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  else WindowManager.LayoutParams.TYPE_PHONE
+          
+              @SuppressLint("ClickableViewAccessibility")
+              private fun build(url: String) {
+                  d = resources.displayMetrics.density
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val sp = Prefs.sp(this)
+                  val dm = resources.displayMetrics
+                  val wdp = sp.getInt("wdp", 280)
+                  val hdp = sp.getInt("hdp", wdp * 9 / 16 + 32)
+          
+                  lp = WindowManager.LayoutParams(
+                      dp(wdp), dp(hdp), overlayType(),
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = dp(16)
+                      y = dp(100)
+                      alpha = sp.getInt("alpha", 100) / 100f
+                  }
+                  bp = WindowManager.LayoutParams(
+                      dp(48), dp(48), overlayType(),
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START }
+          
+                  val c = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = GradientDrawable().apply {
+                          setColor(0xFF0F0F0F.toInt())
+                          cornerRadius = dp(14).toFloat()
+                      }
+                      outlineProvider = ViewOutlineProvider.BACKGROUND
+                      clipToOutline = true
+                  }
+          
+                  // Top bar
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(0xFF212121.toInt())
+                      setPadding(dp(10), 0, dp(2), 0)
+                  }
+                  val title = TextView(this).apply {
+                      text = "▶ FloatTube"
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                  }
+                  bar.addView(title, LinearLayout.LayoutParams(0, -1, 1f))
+                  fun btn(t: String, click: () -> Unit) = TextView(this).apply {
+                      text = t
+                      textSize = 15f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      setOnClickListener { click() }
+                  }
+                  bar.addView(btn("◐") {
+                      val steps = intArrayOf(100, 80, 60, 40)
+                      val cur = (lp.alpha * 100).toInt()
+                      val idx = steps.indexOfFirst { it <= cur }.let { if (it < 0) 0 else it }
+                      val next = steps[(idx + 1) % steps.size]
+                      lp.alpha = next / 100f
+                      sp.edit().putInt("alpha", next).apply()
+                      wm.updateViewLayout(c, lp)
+                  }, LinearLayout.LayoutParams(dp(34), -1))
+                  bar.addView(btn("—") { minimize() }, LinearLayout.LayoutParams(dp(34), -1))
+                  bar.addView(btn("⤢") { openApp() }, LinearLayout.LayoutParams(dp(34), -1))
+                  bar.addView(btn("✕") { stopSelf() }, LinearLayout.LayoutParams(dp(34), -1))
+                  makeDrag(bar, lp, c, null)
+          
+                  // Web + resize grip
+                  val w = WebView(this)
+                  Web.setup(w)
+                  w.webViewClient = Web.client()
+                  w.setBackgroundColor(Color.BLACK)
+                  web = w
+                  val frame = FrameLayout(this)
+                  frame.addView(w, FrameLayout.LayoutParams(-1, -1))
+                  val grip = TextView(this).apply {
+                      text = "◢"
+                      textSize = 16f
+                      setTextColor(0xCCFFFFFF.toInt())
+                      gravity = Gravity.END or Gravity.BOTTOM
+                      setPadding(0, 0, dp(5), dp(2))
+                  }
+                  frame.addView(grip, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.END or Gravity.BOTTOM))
+                  grip.setOnTouchListener(object : View.OnTouchListener {
+                      var sx = 0f
+                      var sy = 0f
+                      var sw = 0
+                      var sh = 0
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  sx = e.rawX; sy = e.rawY; sw = lp.width; sh = lp.height
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  lp.width = (sw + e.rawX - sx).toInt().coerceIn(dp(160), dm.widthPixels)
+                                  lp.height = (sh + e.rawY - sy).toInt().coerceIn(dp(120), dm.heightPixels)
+                                  wm.updateViewLayout(c, lp)
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  sp.edit().putInt("wdp", (lp.width / d).toInt())
+                                      .putInt("hdp", (lp.height / d).toInt()).apply()
+                              }
+                          }
+                          return true
+                      }
+                  })
+          
+                  c.addView(bar, LinearLayout.LayoutParams(-1, dp(32)))
+                  c.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
+                  card = c
+                  wm.addView(c, lp)
+                  w.loadUrl(url)
+              }
+          
+              @SuppressLint("ClickableViewAccessibility")
+              private fun makeDrag(v: View, p: WindowManager.LayoutParams, target: View, onTap: (() -> Unit)?) {
+                  v.setOnTouchListener(object : View.OnTouchListener {
+                      var sx = 0f
+                      var sy = 0f
+                      var ox = 0
+                      var oy = 0
+                      var moved = false
+                      override fun onTouch(view: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  sx = e.rawX; sy = e.rawY; ox = p.x; oy = p.y; moved = false
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dx = e.rawX - sx
+                                  val dy = e.rawY - sy
+                                  if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                                  p.x = ox + dx.toInt()
+                                  p.y = oy + dy.toInt()
+                                  wm.updateViewLayout(target, p)
+                              }
+                              MotionEvent.ACTION_UP -> if (!moved) onTap?.invoke()
+                          }
+                          return true
+                      }
+                  })
+              }
+          
+              // Minimize: nagiging bubble, tuloy pa rin ang tunog
+              private fun minimize() {
+                  val c = card ?: return
+                  minimized = true
+                  prevW = lp.width
+                  prevH = lp.height
+                  c.visibility = View.INVISIBLE
+                  lp.width = 1
+                  lp.height = 1
+                  lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  wm.updateViewLayout(c, lp)
+          
+                  bp.x = lp.x
+                  bp.y = lp.y
+                  val b = TextView(this).apply {
+                      text = "▶"
+                      textSize = 18f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0xEEFF0000.toInt())
+                      }
+                  }
+                  makeDrag(b, bp, b) { restore() }
+                  bubble = b
+                  wm.addView(b, bp)
+              }
+          
+              private fun restore() {
+                  val c = card ?: return
+                  bubble?.let { wm.removeView(it) }
+                  bubble = null
+                  minimized = false
+                  lp.x = bp.x
+                  lp.y = bp.y
+                  lp.width = prevW
+                  lp.height = prevH
+                  lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                  c.visibility = View.VISIBLE
+                  wm.updateViewLayout(c, lp)
+              }
+          
+              private fun openApp() {
+                  val w = web ?: return
+                  Web.grab(w) { url ->
+                      startActivity(
+                          Intent(this, MainActivity::class.java)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                              .putExtra("url", url)
+                      )
+                      stopSelf()
+                  }
+              }
+          
+              override fun onDestroy() {
+                  try { card?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  try { bubble?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  web?.destroy()
+                  card = null
+                  bubble = null
+                  super.onDestroy()
+              }
+          }
+          FT_EOF
+          mkdir -p app/src/main/java/com/sttar/floattube
+          cat > app/src/main/java/com/sttar/floattube/KeepAliveService.kt <<'FT_EOF'
+          package com.sttar.floattube
+          
+          import android.app.Service
+          import android.content.Intent
+          import android.os.IBinder
+          
+          class KeepAliveService : Service() {
+              override fun onBind(i: Intent?): IBinder? = null
+              override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+                  Notif.start(this, "Background play active", 1)
+                  return START_STICKY
+              }
+          }
+          FT_EOF
+          mkdir -p app/src/main/java/com/sttar/floattube
+          cat > app/src/main/java/com/sttar/floattube/MainActivity.kt <<'FT_EOF'
+          package com.sttar.floattube
+          
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          
+          class MainActivity : Activity() {
+              private lateinit var web: WebView
+              private lateinit var root: FrameLayout
+              private var customView: View? = null
+              private var customCb: WebChromeClient.CustomViewCallback? = null
+          
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  window.statusBarColor = Color.BLACK
+                  root = FrameLayout(this)
+                  web = WebView(this)
+                  Web.setup(web)
+                  web.webViewClient = Web.client()
+                  web.setBackgroundColor(Color.BLACK)
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onShowCustomView(v: View, cb: CustomViewCallback) {
+                          customView = v
+                          customCb = cb
+                          root.addView(v, FrameLayout.LayoutParams(-1, -1))
+                          web.visibility = View.INVISIBLE
+                          window.decorView.systemUiVisibility =
+                              View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                                  View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                      }
+          
+                      override fun onHideCustomView() {
+                          customView?.let { root.removeView(it) }
+                          customView = null
+                          customCb?.onCustomViewHidden()
+                          web.visibility = View.VISIBLE
+                          window.decorView.systemUiVisibility = 0
+                      }
+                  }
+                  root.addView(web, FrameLayout.LayoutParams(-1, -1))
+          
+                  // Maliit na side buttons: floating + settings
+                  val d = resources.displayMetrics.density
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  fun btn(t: String, click: () -> Unit) = TextView(this).apply {
+                      text = t
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setTextColor(Color.WHITE)
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0x88000000.toInt())
+                      }
+                      setOnClickListener { click() }
+                  }
+                  col.addView(btn("⤢") { goFloat() }, LinearLayout.LayoutParams((36 * d).toInt(), (36 * d).toInt()).apply { bottomMargin = (8 * d).toInt() })
+                  col.addView(btn("⚙") { startActivity(Intent(this, SettingsActivity::class.java)) }, LinearLayout.LayoutParams((36 * d).toInt(), (36 * d).toInt()))
+                  root.addView(col, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = (4 * d).toInt() })
+          
+                  setContentView(root)
+          
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  val ks = Intent(this, KeepAliveService::class.java)
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(ks) else startService(ks)
+          
+                  if (s == null) web.loadUrl(intent.getStringExtra("url") ?: "https://m.youtube.com")
+              }
+          
+              private fun goFloat() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "I-allow muna ang 'Display over other apps'", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(this, SettingsActivity::class.java))
+                      return
+                  }
+                  Web.grab(web) { url ->
+                      val i = Intent(this, FloatingService::class.java).putExtra("url", url)
+                      if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                      moveTaskToBack(true)
+                  }
+              }
+          
+              override fun onNewIntent(i: Intent) {
+                  super.onNewIntent(i)
+                  i.getStringExtra("url")?.let { web.loadUrl(it) }
+              }
+          
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  when {
+                      customView != null -> {
+                          customView?.let { root.removeView(it) }
+                          customView = null
+                          customCb?.onCustomViewHidden()
+                          web.visibility = View.VISIBLE
+                          window.decorView.systemUiVisibility = 0
+                      }
+                      web.canGoBack() -> web.goBack()
+                      else -> moveTaskToBack(true)
+                  }
+              }
+          
+              override fun onDestroy() {
+                  stopService(Intent(this, KeepAliveService::class.java))
+                  super.onDestroy()
+              }
+          }
+          FT_EOF
+          mkdir -p app/src/main/java/com/sttar/floattube
+          cat > app/src/main/java/com/sttar/floattube/SettingsActivity.kt <<'FT_EOF'
+          package com.sttar.floattube
+          
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.SeekBar
+          import android.widget.TextView
+          
+          class SettingsActivity : Activity() {
+              private lateinit var status: TextView
+          
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  val d = resources.displayMetrics.density
+                  val sp = Prefs.sp(this)
+                  val pad = (20 * d).toInt()
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, (40 * d).toInt(), pad, pad)
+                      setBackgroundColor(0xFF0F0F0F.toInt())
+                  }
+                  fun label(t: String, size: Float = 14f) = TextView(this).apply {
+                      text = t
+                      textSize = size
+                      setTextColor(Color.WHITE)
+                      setPadding(0, (14 * d).toInt(), 0, (6 * d).toInt())
+                  }
+          
+                  col.addView(label("Settings", 22f))
+                  status = label("")
+                  col.addView(status)
+                  col.addView(Button(this).apply {
+                      text = "Enable floating window"
+                      setOnClickListener {
+                          startActivity(
+                              Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                          )
+                      }
+                  })
+          
+                  val aLabel = label("")
+                  col.addView(aLabel)
+                  val a = SeekBar(this).apply { max = 70; progress = sp.getInt("alpha", 100) - 30 }
+                  aLabel.text = "Opacity: ${a.progress + 30}%"
+                  a.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(b: SeekBar, p: Int, u: Boolean) {
+                          aLabel.text = "Opacity: ${p + 30}%"
+                          sp.edit().putInt("alpha", p + 30).apply()
+                      }
+                      override fun onStartTrackingTouch(b: SeekBar) {}
+                      override fun onStopTrackingTouch(b: SeekBar) {}
+                  })
+                  col.addView(a)
+          
+                  val wLabel = label("")
+                  col.addView(wLabel)
+                  val w = SeekBar(this).apply { max = 220; progress = sp.getInt("wdp", 280) - 180 }
+                  wLabel.text = "Default width: ${w.progress + 180} dp"
+                  w.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(b: SeekBar, p: Int, u: Boolean) {
+                          val v = p + 180
+                          wLabel.text = "Default width: $v dp"
+                          sp.edit().putInt("wdp", v).putInt("hdp", v * 9 / 16 + 32).apply()
+                      }
+                      override fun onStartTrackingTouch(b: SeekBar) {}
+                      override fun onStopTrackingTouch(b: SeekBar) {}
+                  })
+                  col.addView(w)
+          
+                  col.addView(label("Tip: sa floating window, i-drag ang taas para ilipat, ◢ sa kanang-baba para mag-resize, — para gawing bubble, ◐ para palitan ang opacity."))
+                  setContentView(col)
+              }
+          
+              override fun onResume() {
+                  super.onResume()
+                  status.text = if (Settings.canDrawOverlays(this)) "Floating permission: ON ✅"
+                  else "Floating permission: OFF ❌"
+              }
+          }
+          FT_EOF
+          mkdir -p app/src/main/java/com/sttar/floattube
+          cat > app/src/main/java/com/sttar/floattube/Util.kt <<'FT_EOF'
+          package com.sttar.floattube
+          
+          import android.annotation.SuppressLint
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.webkit.*
+          import java.io.ByteArrayInputStream
+          
+          object Prefs {
+              fun sp(c: Context): SharedPreferences = c.getSharedPreferences("ft", Context.MODE_PRIVATE)
+          }
+          
+          object Notif {
+              fun start(s: Service, text: String, id: Int) {
+                  val nm = s.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  val b = if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(
+                          NotificationChannel("ft", "FloatTube", NotificationManager.IMPORTANCE_LOW)
+                      )
+                      Notification.Builder(s, "ft")
+                  } else {
+                      Notification.Builder(s)
+                  }
+                  val pi = PendingIntent.getActivity(
+                      s, 0, Intent(s, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = b.setContentTitle("FloatTube").setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .setContentIntent(pi).setOngoing(true).build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      s.startForeground(id, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                  } else {
+                      s.startForeground(id, n)
+                  }
+              }
+          }
+          
+          object Web {
+              const val UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                  "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+          
+              private val blocked = listOf(
+                  "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+                  "/pagead/", "/api/stats/ads", "/ptracking", "adservice.google", "/get_midroll_"
+              )
+          
+              // Ad skipper + background play (fake "tab visible")
+              private const val JS = """
+          (function(){
+           if(window.__ft) return; window.__ft=1;
+           try{
+            Object.defineProperty(document,'hidden',{get:function(){return false}});
+            Object.defineProperty(document,'visibilityState',{get:function(){return 'visible'}});
+            document.addEventListener('visibilitychange',function(e){e.stopImmediatePropagation()},true);
+           }catch(e){}
+           var css=document.createElement('style');
+           css.textContent='ytm-promoted-sparkles-web-renderer,ytm-promoted-video-renderer,ytm-companion-ad-renderer,.video-ads,ytm-statement-banner-renderer,ad-slot-renderer{display:none!important}';
+           document.head.appendChild(css);
+           setInterval(function(){
+            var p=document.querySelector('.html5-video-player');
+            var v=document.querySelector('video');
+            var ad=p&&(p.classList.contains('ad-showing')||p.classList.contains('ad-interrupting'));
+            if(ad&&v){ v.muted=true; window.__am=1; if(isFinite(v.duration)) v.currentTime=v.duration; }
+            var b=document.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-ad-overlay-close-button');
+            if(b) b.click();
+            if(!ad&&v&&window.__am){ v.muted=false; window.__am=0; }
+           },300);
+          })();
+          """
+          
+              @SuppressLint("SetJavaScriptEnabled")
+              fun setup(w: WebView) {
+                  w.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                      userAgentString = UA
+                  }
+                  CookieManager.getInstance().setAcceptCookie(true)
+              }
+          
+              fun client() = object : WebViewClient() {
+                  override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
+                      val u = r.url.toString()
+                      if (blocked.any { u.contains(it) }) {
+                          return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                      }
+                      return null
+                  }
+          
+                  override fun onPageFinished(v: WebView, url: String?) {
+                      v.evaluateJavascript(JS, null)
+                  }
+              }
+          
+              // Kunin current URL + oras ng video, pause para hindi mag-double play
+              fun grab(w: WebView, cb: (String) -> Unit) {
+                  val js = "(function(){var v=document.querySelector('video');" +
+                      "var t=v?Math.floor(v.currentTime):0;if(v)v.pause();" +
+                      "return location.href.split('#')[0]+'|'+t;})()"
+                  w.evaluateJavascript(js) { r ->
+                      val s = (r ?: "").trim('"').replace("\\/", "/")
+                      val parts = s.split("|")
+                      var u = parts[0].ifEmpty { "https://m.youtube.com" }
+                      val t = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                      if (u.contains("/watch") && t > 0) u += "&t=${t}s"
+                      cb(u)
+                  }
+              }
+          }
+          FT_EOF
+          cat > build.gradle.kts <<'FT_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          FT_EOF
+          cat > gradle.properties <<'FT_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          FT_EOF
+          cat > settings.gradle.kts <<'FT_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "FloatTube"
+          include(":app")
+          FT_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build
+        run: gradle assembleDebug -p proj
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FloatTube-APK
+          path: proj/app/build/outputs/apk/debug/*.apk
